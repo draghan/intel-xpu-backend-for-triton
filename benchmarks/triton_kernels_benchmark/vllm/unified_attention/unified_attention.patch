@@ -1,8 +1,9 @@
 diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attention/ops/triton_unified_attention.py
+index 0ffe850..f3a9e9c 100644
 --- a/vllm/v1/attention/ops/triton_unified_attention.py
 +++ b/vllm/v1/attention/ops/triton_unified_attention.py
-@@ -54,6 +54,36 @@
-     return data.to(Q.dtype)
+@@ -175,6 +175,36 @@ def _store_output_td(
+     )
  
  
 +def prune_unified_attention_configs(configs, named_args, **kwargs):
@@ -37,8 +38,8 @@ diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attenti
 +)
  @triton.jit
  def kernel_unified_attention(
-     # Output destinations.  In 2D mode we write the final result into
-@@ -68,6 +98,7 @@
+     # Output destination for the 2D path.  In 3D mode per-segment partials
+@@ -188,6 +218,7 @@ def kernel_unified_attention(
      sink_ptr,
      block_tables_ptr,
      seq_lens_ptr,
@@ -46,7 +47,7 @@ diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attenti
      alibi_slopes_ptr,
      qq_bias_ptr,
      # Scalars
-@@ -111,6 +142,7 @@
+@@ -232,6 +263,7 @@ def kernel_unified_attention(
      BLOCK_M: tl.constexpr,
      NUM_SEGMENTS_PER_SEQ: tl.constexpr,
      USE_FP8: tl.constexpr,
@@ -54,17 +55,17 @@ diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attenti
      # Toggles 2D vs 3D layout.  The 2D path runs the full sequence in one
      # tile loop and writes to ``output_ptr``.  The 3D path scopes the loop
      # to ``[segm_idx, segm_idx+1) × tiles_per_segment`` and writes
-@@ -145,6 +177,9 @@
-     CHUNK_LOOKBACK: tl.constexpr = -1,
-     CHUNK_SIZE: tl.constexpr = -1,
+@@ -279,6 +311,9 @@ def kernel_unified_attention(
+     USE_TD_QO: tl.constexpr = False,
+     Q_IS_FP8: tl.constexpr = False,
  ):
 +    tl.static_assert(BLOCK_SIZE % TILE_SIZE == 0, "BLOCK_SIZE must be multiple of TILE_SIZE")
 +    tl.static_assert(BLOCK_SIZE >= TILE_SIZE, "BLOCK_SIZE must be >= TILE_SIZE")
 +
-     # Per-(token, head) scale caches (used iff KV_QUANT_MODE in {2, 3}).
-     USE_PER_TOKEN_HEAD_SCALES: tl.constexpr = (KV_QUANT_MODE >= 2) and (KV_QUANT_MODE <= 3)
- 
-@@ -167,34 +202,43 @@
+     # Per-(token, head) scale caches: used iff KV_QUANT_MODE in {2, 3}.
+     USE_PER_TOKEN_HEAD_SCALES: tl.constexpr = (KV_QUANT_MODE >= 2) and (
+         KV_QUANT_MODE <= 3
+@@ -310,7 +345,13 @@ def kernel_unified_attention(
  
      if IS_3D:
          tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE_SIZE)
@@ -79,101 +80,7 @@ diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attenti
              return
      else:
          tiles_per_segment = 0
- 
-     offs_m = tl.arange(0, BLOCK_M)
--    offs_d = tl.arange(0, HEAD_SIZE_PADDED)
-     offs_t = tl.arange(0, TILE_SIZE)
-     query_pos = q_block_local_idx * BLOCK_Q + offs_m // num_queries_per_kv
- 
--    query_offset_0 = cur_batch_in_all_start_index + query_pos
-     query_offset_1 = kv_head_idx * num_queries_per_kv + offs_m % num_queries_per_kv
--    query_offset = (
--        query_offset_0[:, None] * query_stride_0
--        + query_offset_1[:, None] * query_stride_1
--        + offs_d[None, :]
--    )
--
--    dim_mask = tl.where(offs_d < HEAD_SIZE, 1, 0).to(tl.int1)
-+
-     query_mask_0 = tl.where(query_pos < cur_batch_query_len, 1, 0).to(tl.int1)
-     query_mask_1 = tl.where(query_offset_1 < num_query_heads, 1, 0).to(tl.int1)
- 
-+    q_block_local_len = tl.minimum(BLOCK_Q, cur_batch_query_len - q_block_local_idx * BLOCK_Q)
-+
-     # Q : (BLOCK_M, HEAD_SIZE_PADDED)
--    Q = tl.load(
--        query_ptr + query_offset,
--        mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
--        other=0.0,
--    )
-+    q_base = (query_ptr + (cur_batch_in_all_start_index + q_block_local_idx * BLOCK_Q) * query_stride_0 +
-+              (kv_head_idx * num_queries_per_kv) * query_stride_1)
-+    if HEAD_SIZE == HEAD_SIZE_PADDED:
-+        # This loading is much more efficient on XPU
-+        q_desc = tl.make_tensor_descriptor(base=q_base, shape=(q_block_local_len, num_queries_per_kv * HEAD_SIZE),
-+                                           strides=(query_stride_0, 1),
-+                                           block_shape=(BLOCK_Q, num_queries_per_kv * HEAD_SIZE_PADDED))
-+        Q_raw = q_desc.load([0, 0])  # Shape: (BLOCK_Q, num_queries_per_kv * HEAD_SIZE_PADDED)
-+    else:
-+        q_desc = tl.make_tensor_descriptor(base=q_base, shape=(q_block_local_len, num_queries_per_kv, HEAD_SIZE),
-+                                           strides=(query_stride_0, query_stride_1, 1),
-+                                           block_shape=(BLOCK_Q, num_queries_per_kv, HEAD_SIZE_PADDED))
-+        Q_raw = q_desc.load([0, 0, 0])
-+    Q = Q_raw.reshape(BLOCK_M, HEAD_SIZE_PADDED)
- 
-     block_table_offset = seq_idx * block_table_stride
- 
-@@ -238,35 +282,23 @@
-         seq_offset = j * TILE_SIZE + offs_t
-         tile_mask = seq_offset < max_seq_prefix_len
- 
--        physical_block_idx = tl.load(
--            block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
--        ).to(tl.int64)
--
--        v_offset = (
--            physical_block_idx[:, None] * stride_v_cache_0
--            + kv_head_idx * stride_v_cache_2
--            + offs_d[None, :] * stride_v_cache_3
--            + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
--        )
--        k_offset = (
--            physical_block_idx[None, :] * stride_k_cache_0
--            + kv_head_idx * stride_k_cache_2
--            + offs_d[:, None] * stride_k_cache_3
--            + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
--        )
-+        physical_block_idx = tl.load(block_tables_ptr + block_table_offset + j // (BLOCK_SIZE // TILE_SIZE)).to(
-+            tl.int64)
-+
-+        v_base = value_cache_ptr + physical_block_idx * stride_v_cache_0 + kv_head_idx * stride_v_cache_2
-+        v_desc = tl.make_tensor_descriptor(base=v_base, shape=(BLOCK_SIZE, HEAD_SIZE),
-+                                           strides=(stride_v_cache_1, stride_v_cache_3),
-+                                           block_shape=(TILE_SIZE, HEAD_SIZE_PADDED))
-+        k_base = key_cache_ptr + physical_block_idx * stride_k_cache_0 + kv_head_idx * stride_k_cache_2
-+        k_desc = tl.make_tensor_descriptor(base=k_base, shape=(BLOCK_SIZE, HEAD_SIZE),
-+                                           strides=(stride_k_cache_1, stride_k_cache_3),
-+                                           block_shape=(TILE_SIZE, HEAD_SIZE_PADDED))
-         # K : (HEAD_SIZE, TILE_SIZE)
--        K_load = tl.load(
--            key_cache_ptr + k_offset,
--            mask=dim_mask[:, None] & tile_mask[None, :],
--            other=0.0,
--        )
-+        offset_in_block = (j * TILE_SIZE) % BLOCK_SIZE
-+        K_load = k_desc.load([offset_in_block, 0]).T
-         K = _cast_kv_tile(K_load, Q, k_scale, KV_QUANT_MODE)
-         # V : (TILE_SIZE, HEAD_SIZE)
--        V_load = tl.load(
--            value_cache_ptr + v_offset,
--            mask=dim_mask[None, :] & tile_mask[:, None],
--            other=0.0,
--        )
-+        V_load = v_desc.load([offset_in_block, 0])
-         V = _cast_kv_tile(V_load, Q, v_scale, KV_QUANT_MODE)
- 
-         # Per-(token, head) scales for INT8 / FP8 per-token-head modes.
-@@ -330,13 +362,8 @@
+@@ -540,19 +581,14 @@ def kernel_unified_attention(
          M, L, P, alpha = softmax_step(S, M, L)
          acc = acc * alpha[:, None]
  
@@ -189,64 +96,15 @@ diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attenti
          if USE_PER_TOKEN_HEAD_SCALES:
              # Per-token-head quant: apply v_scale to P instead of V.
              P_v = (P * v_token_head_scales[None, :]).to(V.dtype)
-@@ -346,19 +373,19 @@
+-            acc += tl.dot(P_v, V)
++            acc = tl.dot(P_v, V, acc)
+         else:
+-            acc += tl.dot(P.to(V.dtype), V)
++            acc = tl.dot(P.to(V.dtype), V, acc)
  
      # ---- Epilogue ---------------------------------------------------------
      if IS_3D:
-+        query_offset_0 = cur_batch_in_all_start_index + query_pos
-+
-         # Store per-segment partials; finalized by ``reduce_segments``.
--        segm_output_offset = (
--            query_offset_0[:, None].to(tl.int64)
--            * (num_query_heads * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
--            + query_offset_1[:, None] * (NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
--            + segm_idx * HEAD_SIZE_PADDED
--            + tl.arange(0, HEAD_SIZE_PADDED)[None, :]
--        )
--        tl.store(
--            segm_output_ptr + segm_output_offset,
--            acc,
--            mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
--        )
-+        # TD segm output store
-+        acc = acc.to(segm_output_ptr.dtype.element_ty)
-+        segm_output_offset = (cur_batch_in_all_start_index + q_block_local_idx * BLOCK_Q) * (
-+            num_query_heads * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED) + (kv_head_idx * num_queries_per_kv) * (
-+                NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED) + segm_idx * HEAD_SIZE_PADDED
-+        segm_output_desc = tl.make_tensor_descriptor(
-+            base=segm_output_ptr + segm_output_offset, shape=(q_block_local_len, num_queries_per_kv, HEAD_SIZE),
-+            strides=(num_query_heads * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED, NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED, 1),
-+            block_shape=(BLOCK_Q, num_queries_per_kv, HEAD_SIZE_PADDED))
-+        segm_output_desc.store([0, 0, 0], acc.reshape(BLOCK_Q, num_queries_per_kv, HEAD_SIZE_PADDED))
-         store_segm_reduce_scalars(
-             segm_max_ptr,
-             segm_expsum_ptr,
-@@ -377,16 +404,14 @@
-         if USE_FP8:
-             acc = acc * tl.load(out_scale)
-             acc = tl.clamp(acc, FP8_MIN, FP8_MAX)
--        output_offset = (
--            query_offset_0[:, None] * output_stride_0
--            + query_offset_1[:, None] * output_stride_1
--            + offs_d[None, :]
--        )
--        tl.store(
--            output_ptr + output_offset,
--            acc,
--            mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
--        )
-+        output_offset = (cur_batch_in_all_start_index + q_block_local_idx * BLOCK_Q) * output_stride_0 + (
-+            kv_head_idx * num_queries_per_kv) * output_stride_1
-+        output_base = output_ptr + output_offset
-+        output_desc = tl.make_tensor_descriptor(base=output_base, shape=(q_block_local_len, num_queries_per_kv, HEAD_SIZE),
-+                                                strides=(output_stride_0, output_stride_1, 1),
-+                                                block_shape=(BLOCK_Q, num_queries_per_kv, HEAD_SIZE_PADDED))
-+        acc = acc.to(output_ptr.dtype.element_ty)
-+        output_desc.store([0, 0, 0], acc.reshape(BLOCK_Q, num_queries_per_kv, HEAD_SIZE_PADDED))
- 
- 
- @triton.jit
-@@ -396,6 +421,7 @@
+@@ -659,6 +695,7 @@ def reduce_segments(
      # [num_tokens, num_query_heads, max_num_segments, head_size]
      segm_max_ptr,  # [num_tokens, num_query_heads, max_num_segments]
      segm_expsum_ptr,  # [num_tokens, num_query_heads, max_num_segments]
@@ -254,7 +112,7 @@ diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attenti
      seq_lens_ptr,  # [num_seqs]
      num_seqs,  # int
      num_query_heads: tl.constexpr,  # int
-@@ -403,7 +429,6 @@
+@@ -666,7 +703,6 @@ def reduce_segments(
      output_stride_0: tl.int64,  # int
      output_stride_1: tl.int64,  # int, should be equal to head_size
      block_table_stride: tl.int64,  # int
@@ -262,7 +120,7 @@ diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attenti
      HEAD_SIZE: tl.constexpr,  # int, must be power of 2
      HEAD_SIZE_PADDED: tl.constexpr,  # int, must be power of 2
      query_start_len_ptr,  # [num_seqs+1]
-@@ -423,12 +448,8 @@
+@@ -686,12 +722,8 @@ def reduce_segments(
      # sequence len for this particular sequence
      seq_len = tl.load(seq_lens_ptr + seq_idx)
  
@@ -276,7 +134,7 @@ diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attenti
      segm_mask = tl.arange(0, NUM_SEGMENTS_PER_SEQ) < tl.full(
          [NUM_SEGMENTS_PER_SEQ], act_num_segments, dtype=tl.int32
      )
-@@ -606,28 +627,17 @@
+@@ -872,20 +904,8 @@ def unified_attention(
      elif sliding_window_val <= 0:
          chunk_lookback = -1
  
@@ -286,9 +144,20 @@ diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attenti
 -    TILE_SIZE_DECODE = _get_tile_size(
 -        head_size, sliding_window_val, q.element_size(), is_prefill=False
 -    )
+-
+-    # USE_TD requires BLOCK_SIZE % TILE_SIZE == 0 (enforced by a
+-    # ``tl.static_assert`` in the kernel).  The default prefill tile
+-    # size (32) is larger than a common ``block_size=16``, so clamp it
+-    # down when TD is enabled.  Zero overhead when disabled.
+-    if use_td:
+-        TILE_SIZE_PREFILL = min(TILE_SIZE_PREFILL, block_size)
+-        TILE_SIZE_DECODE = min(TILE_SIZE_DECODE, block_size)
 +    # Tile size is selected by Triton autotuning between 16 and 32.
 +    is_fp8_input = q.element_size() == 1
  
+     # Tensor descriptors for Q load / output store require every element
+     # of ``block_shape`` to be a power of 2.  ``num_queries_per_kv`` is
+@@ -928,18 +948,11 @@ def unified_attention(
      # Launch the 2D kernel if
      # 1. No intermediate tiled softmax buffers for the 3D kernel have been allocated, or
      # 2. The batch includes at least one prefill request, or
@@ -312,10 +181,10 @@ diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attenti
  
      # The kernel signature is the same for 2D and 3D — only the launch
      # grid + a handful of constexpr toggles differ.  Per-token-head scale
-@@ -649,18 +659,47 @@
+@@ -960,18 +973,47 @@ def unified_attention(
          v_scale_ptr = None
- 
-     # 3D needs real segm tensors; 2D never touches them.
+     # 3D needs real segm tensors; 2D never touches them.  Pass ``None`` in
+     # 2D mode so Triton can skip materialising these pointer arguments.
 +    active_segments = None
 +    if use_3d:
 +        num_par_softmax_segments = 16
@@ -362,31 +231,31 @@ diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attenti
  
      kernel_unified_attention[grid](
          output_ptr=out,
-@@ -670,6 +709,7 @@
+@@ -984,6 +1026,7 @@ def unified_attention(
          sink_ptr=sinks,
          block_tables_ptr=block_table,
          seq_lens_ptr=seqused_k,
 +        active_segments_ptr=active_segments_ptr,
          alibi_slopes_ptr=alibi_slopes,
          qq_bias_ptr=qq_bias,
-         scale=softmax_scale,
-@@ -686,7 +726,6 @@
+         k_scale_cache_ptr=k_scale_ptr,
+@@ -1003,7 +1046,6 @@ def unified_attention(
          output_stride_1=out.stride(1),
          qq_bias_stride_0=qq_bias.stride(0) if use_qq_bias else 0,
          BLOCK_SIZE=block_size,
 -        TILE_SIZE=tile_size,
          HEAD_SIZE=head_size,
-         HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
+         HEAD_SIZE_PADDED=head_size_padded,
          USE_ALIBI_SLOPES=use_alibi_slopes,
-@@ -712,6 +751,7 @@
+@@ -1035,6 +1077,7 @@ def unified_attention(
          BLOCK_M=BLOCK_M,
          NUM_SEGMENTS_PER_SEQ=num_segments,
          USE_FP8=output_scale is not None,
 +        IS_FP8_INPUT=is_fp8_input,
          IS_3D=use_3d,
          KV_QUANT_MODE=kv_quant_mode,
-         k_scale_cache_ptr=k_scale_ptr,
-@@ -735,6 +775,7 @@
+         Q_IS_FP8=(q.dtype == current_platform.fp8_dtype()),
+@@ -1050,6 +1093,7 @@ def unified_attention(
              segm_output_ptr=softmax_segm_output,
              segm_max_ptr=softmax_segm_max,
              segm_expsum_ptr=softmax_segm_expsum,
@@ -394,11 +263,11 @@ diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attenti
              seq_lens_ptr=seqused_k,
              num_seqs=num_seqs,
              num_query_heads=num_query_heads,
-@@ -742,7 +783,6 @@
+@@ -1057,7 +1101,6 @@ def unified_attention(
              output_stride_0=out.stride(0),
              output_stride_1=out.stride(1),
              block_table_stride=block_table.stride(0),
 -            TILE_SIZE=TILE_SIZE_DECODE,
              HEAD_SIZE=head_size,
-             HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
+             HEAD_SIZE_PADDED=head_size_padded,
              query_start_len_ptr=cu_seqlens_q,
