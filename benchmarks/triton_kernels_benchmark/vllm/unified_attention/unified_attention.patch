@@ -1,5 +1,5 @@
 diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attention/ops/triton_unified_attention.py
-index 0ffe850..cabd606 100644
+index 0ffe850..b6ecb53 100644
 --- a/vllm/v1/attention/ops/triton_unified_attention.py
 +++ b/vllm/v1/attention/ops/triton_unified_attention.py
 @@ -7,8 +7,6 @@
@@ -19,45 +19,77 @@ index 0ffe850..cabd606 100644
      init_softmax_M,
      load_qq_bias_tile,
      resolve_seq_and_query_len,
-@@ -175,6 +172,115 @@ def _store_output_td(
+@@ -175,6 +172,147 @@ def _store_output_td(
      )
  
  
-+# (num_warps, num_stages) launch-parameter candidates, tuned for both kernels.
-+# 16 warps x 3 stages is omitted: high warp count plus deep pipelining
++# Attention-kernel (num_warps, num_stages) candidates.  num_stages is widened
++# to 1..4 (deeper software pipelining can hide 2D-block-load latency).  16
++# warps is capped at <=2 stages: high warp count plus deep pipelining
 +# over-subscribes registers/SLM on XPU.
-+WARP_STAGE_CANDIDATES = [
-+    (2, 2),
-+    (2, 3),
-+    (4, 2),
-+    (4, 3),
-+    (8, 2),
-+    (8, 3),
-+    (16, 2),
++ATTENTION_WARP_STAGE_CANDIDATES = [
++    (num_warps, num_stages)
++    for num_warps in (2, 4, 8, 16)
++    for num_stages in (1, 2, 3, 4)
++    if not (num_warps == 16 and num_stages >= 3)
++]
++
++# Intel-XPU-specific launch knobs probed only for the attention kernel, where
++# register pressure and DPAS sub-group width matter.  grf_mode='256' gives each
++# thread a larger register file (requires num_warps <= 32); warp_size=16 matches
++# the DPAS sub-group width on PVC/BMG.  Kept as a curated subset (not a full
++# cross product with every warp/stage pair) so the search space stays bounded;
++# the prune callback further trims the BLOCK_M x TILE_SIZE axis per shape.
++ATTENTION_KNOB_VARIANTS = [
++    # (num_warps, num_stages, extra_kwargs)
++    *[(w, s, {}) for w, s in ATTENTION_WARP_STAGE_CANDIDATES],
++    (4, 2, {"grf_mode": "256"}),
++    (8, 2, {"grf_mode": "256"}),
++    (8, 3, {"grf_mode": "256"}),
++    (4, 2, {"warp_size": 16}),
++    (8, 2, {"warp_size": 16}),
++    (8, 2, {"grf_mode": "256", "warp_size": 16}),
 +]
 +
 +ATTENTION_AUTOTUNE_CONFIGS = [
 +    triton.Config(
-+        {"BLOCK_M": block_m, "TILE_SIZE": tile_size},
++        {"BLOCK_M": block_m, "TILE_SIZE": tile_size, **extra},
 +        num_warps=num_warps,
 +        num_stages=num_stages,
 +    )
 +    for block_m in (16, 32, 64)
 +    for tile_size in (16, 32)
-+    for num_warps, num_stages in WARP_STAGE_CANDIDATES
++    for num_warps, num_stages, extra in ATTENTION_KNOB_VARIANTS
++]
++
++# reduce_segments is a memory-bound merge with a single short loop: it wants a
++# low warp count (high occupancy is wasted) and shallow pipelining, so its
++# num_warps is trimmed to {1, 2, 4} and num_stages to {1, 2}.  grf_mode /
++# warp_size are not probed here (no DPAS, negligible register pressure).
++REDUCE_WARP_STAGE_CANDIDATES = [
++    (num_warps, num_stages)
++    for num_warps in (1, 2, 4)
++    for num_stages in (1, 2)
 +]
 +
 +REDUCE_AUTOTUNE_CONFIGS = [
 +    triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-+    for num_warps, num_stages in WARP_STAGE_CANDIDATES
++    for num_warps, num_stages in REDUCE_WARP_STAGE_CANDIDATES
 +]
 +
++# KV_QUANT_MODE and SLIDING_WINDOW are added because this kernel is shared
++# across the quant / non-quant and dense / sliding-window regimes (we do not
++# split into separate kernels): the best launch config differs between them, so
++# they must distinguish autotune cache entries.  Both are low-cardinality
++# constexprs in practice.
 +ATTENTION_AUTOTUNE_KEY = [
 +    "BLOCK_SIZE",
 +    "HEAD_SIZE",
 +    "IS_FP8_INPUT",
 +    "IS_3D",
 +    "num_queries_per_kv",
++    "KV_QUANT_MODE",
++    "SLIDING_WINDOW",
 +]
 +
 +REDUCE_AUTOTUNE_KEY = [
@@ -135,7 +167,7 @@ index 0ffe850..cabd606 100644
  @triton.jit
  def kernel_unified_attention(
      # Output destination for the 2D path.  In 3D mode per-segment partials
-@@ -232,6 +338,7 @@ def kernel_unified_attention(
+@@ -232,6 +370,7 @@ def kernel_unified_attention(
      BLOCK_M: tl.constexpr,
      NUM_SEGMENTS_PER_SEQ: tl.constexpr,
      USE_FP8: tl.constexpr,
@@ -143,7 +175,7 @@ index 0ffe850..cabd606 100644
      # Toggles 2D vs 3D layout.  The 2D path runs the full sequence in one
      # tile loop and writes to ``output_ptr``.  The 3D path scopes the loop
      # to ``[segm_idx, segm_idx+1) × tiles_per_segment`` and writes
-@@ -279,6 +386,9 @@ def kernel_unified_attention(
+@@ -279,6 +418,9 @@ def kernel_unified_attention(
      USE_TD_QO: tl.constexpr = False,
      Q_IS_FP8: tl.constexpr = False,
  ):
@@ -153,7 +185,7 @@ index 0ffe850..cabd606 100644
      # Per-(token, head) scale caches: used iff KV_QUANT_MODE in {2, 3}.
      USE_PER_TOKEN_HEAD_SCALES: tl.constexpr = (KV_QUANT_MODE >= 2) and (
          KV_QUANT_MODE <= 3
-@@ -308,9 +418,33 @@ def kernel_unified_attention(
+@@ -308,9 +450,33 @@ def kernel_unified_attention(
      if q_block_local_idx * BLOCK_Q >= cur_batch_query_len:
          return
  
@@ -187,7 +219,7 @@ index 0ffe850..cabd606 100644
              return
      else:
          tiles_per_segment = 0
-@@ -321,13 +455,8 @@ def kernel_unified_attention(
+@@ -321,13 +487,8 @@ def kernel_unified_attention(
          BLOCK_Q, cur_batch_query_len - q_block_local_idx * BLOCK_Q
      )
  
@@ -201,7 +233,7 @@ index 0ffe850..cabd606 100644
      query_offset = (
          query_offset_0[:, None] * query_stride_0
          + query_offset_1[:, None] * query_stride_1
-@@ -335,8 +464,6 @@ def kernel_unified_attention(
+@@ -335,8 +496,6 @@ def kernel_unified_attention(
      )
  
      dim_mask = tl.where(offs_d < HEAD_SIZE, 1, 0).to(tl.int1)
@@ -210,7 +242,7 @@ index 0ffe850..cabd606 100644
  
      # Q : (BLOCK_M, HEAD_SIZE_PADDED)
      if USE_TD_QO:
-@@ -540,19 +667,14 @@ def kernel_unified_attention(
+@@ -540,19 +699,14 @@ def kernel_unified_attention(
          M, L, P, alpha = softmax_step(S, M, L)
          acc = acc * alpha[:, None]
  
@@ -234,7 +266,7 @@ index 0ffe850..cabd606 100644
  
      # ---- Epilogue ---------------------------------------------------------
      if IS_3D:
-@@ -652,6 +774,11 @@ def kernel_unified_attention(
+@@ -652,6 +806,11 @@ def kernel_unified_attention(
              )
  
  
@@ -246,7 +278,7 @@ index 0ffe850..cabd606 100644
  @triton.jit
  def reduce_segments(
      output_ptr,  # [num_tokens, num_query_heads, head_size]
-@@ -666,7 +793,6 @@ def reduce_segments(
+@@ -666,7 +825,6 @@ def reduce_segments(
      output_stride_0: tl.int64,  # int
      output_stride_1: tl.int64,  # int, should be equal to head_size
      block_table_stride: tl.int64,  # int
@@ -254,7 +286,7 @@ index 0ffe850..cabd606 100644
      HEAD_SIZE: tl.constexpr,  # int, must be power of 2
      HEAD_SIZE_PADDED: tl.constexpr,  # int, must be power of 2
      query_start_len_ptr,  # [num_seqs+1]
-@@ -679,36 +805,24 @@ def reduce_segments(
+@@ -679,36 +837,24 @@ def reduce_segments(
      query_token_idx = tl.program_id(0)
      query_head_idx = tl.program_id(1)
  
@@ -299,7 +331,7 @@ index 0ffe850..cabd606 100644
      overall_expsum = tl.sum(segm_expsum)
  
      # load, rescale, and add segment attention outputs
-@@ -846,22 +960,6 @@ def unified_attention(
+@@ -846,22 +992,6 @@ def unified_attention(
      num_queries_per_kv = num_query_heads // num_kv_heads
      head_size = q.shape[2]
  
@@ -322,7 +354,7 @@ index 0ffe850..cabd606 100644
      sliding_window_val = 1 + window_size[0] if window_size[0] >= 0 else 0
  
      # Compute chunked block size from sliding window if needed.
-@@ -872,20 +970,9 @@ def unified_attention(
+@@ -872,20 +1002,9 @@ def unified_attention(
      elif sliding_window_val <= 0:
          chunk_lookback = -1
  
@@ -345,7 +377,7 @@ index 0ffe850..cabd606 100644
  
      # Tensor descriptors for Q load / output store require every element
      # of ``block_shape`` to be a power of 2.  ``num_queries_per_kv`` is
-@@ -928,18 +1015,11 @@ def unified_attention(
+@@ -928,18 +1047,11 @@ def unified_attention(
      # Launch the 2D kernel if
      # 1. No intermediate tiled softmax buffers for the 3D kernel have been allocated, or
      # 2. The batch includes at least one prefill request, or
@@ -369,7 +401,7 @@ index 0ffe850..cabd606 100644
  
      # The kernel signature is the same for 2D and 3D — only the launch
      # grid + a handful of constexpr toggles differ.  Per-token-head scale
-@@ -960,18 +1040,49 @@ def unified_attention(
+@@ -960,18 +1072,49 @@ def unified_attention(
          v_scale_ptr = None
      # 3D needs real segm tensors; 2D never touches them.  Pass ``None`` in
      # 2D mode so Triton can skip materialising these pointer arguments.
@@ -424,7 +456,7 @@ index 0ffe850..cabd606 100644
  
      kernel_unified_attention[grid](
          output_ptr=out,
-@@ -1003,7 +1114,6 @@ def unified_attention(
+@@ -1003,7 +1146,6 @@ def unified_attention(
          output_stride_1=out.stride(1),
          qq_bias_stride_0=qq_bias.stride(0) if use_qq_bias else 0,
          BLOCK_SIZE=block_size,
@@ -432,7 +464,7 @@ index 0ffe850..cabd606 100644
          HEAD_SIZE=head_size,
          HEAD_SIZE_PADDED=head_size_padded,
          USE_ALIBI_SLOPES=use_alibi_slopes,
-@@ -1030,11 +1140,10 @@ def unified_attention(
+@@ -1030,11 +1172,10 @@ def unified_attention(
          stride_vs_slot=vs_slot,
          stride_vs_head=vs_head,
          query_start_len_ptr=cu_seqlens_q,
@@ -445,7 +477,7 @@ index 0ffe850..cabd606 100644
          IS_3D=use_3d,
          KV_QUANT_MODE=kv_quant_mode,
          Q_IS_FP8=(q.dtype == current_platform.fp8_dtype()),
-@@ -1057,11 +1166,13 @@ def unified_attention(
+@@ -1057,11 +1198,13 @@ def unified_attention(
              output_stride_0=out.stride(0),
              output_stride_1=out.stride(1),
              block_table_stride=block_table.stride(0),
