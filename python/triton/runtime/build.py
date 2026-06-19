@@ -184,6 +184,22 @@ def _load_module_from_path(name: str, path: str) -> ModuleType:
     return mod
 
 
+def _get_prebuilt_module(hex_key: str, name: str, suffix: str):
+    """Look for a pre-compiled module shipped inside the triton package.
+
+    The pre-built cache is stored under triton/_prebuilt_cache/<base32_key>/<name><suffix>.
+    This allows deploying triton to machines without a C/C++ compiler.
+    """
+    from .cache import _base32
+    base32_key = _base32(hex_key)
+    prebuilt_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                "_prebuilt_cache", base32_key)
+    candidate = os.path.join(prebuilt_dir, f"{name}{suffix}")
+    if os.path.isfile(candidate):
+        return candidate
+    return None
+
+
 def _get_cache_manager(src: bytes, config: dict[str, list[str] | None]):
     digest = hashlib.sha256()
     digest.update(src)
@@ -214,6 +230,15 @@ def _compile_so(src: bytes, src_path: str, name: str, library_dirs: list[str] | 
         except (RuntimeError, ImportError):
             log = logging.getLogger(__name__)
             log.warning(f"Triton cache error: compiled module {name}.so could not be loaded")
+
+    # Check for pre-built modules shipped inside the wheel
+    prebuilt = _get_prebuilt_module(key, name, suffix)
+    if prebuilt is not None:
+        try:
+            return _load_module_from_path(name, prebuilt)
+        except (RuntimeError, ImportError):
+            log = logging.getLogger(__name__)
+            log.warning(f"Triton prebuilt cache: module {name} could not be loaded, falling back to compile")
 
     with tempfile.TemporaryDirectory() as tmpdir:
         so = _build(name, src_path, tmpdir, library_dirs or [], include_dirs or [], libraries or [], ccflags or [],

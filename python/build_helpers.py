@@ -200,14 +200,23 @@ def update_symlink(link_path, source_path):
     source_path = Path(source_path)
     link_path = Path(link_path)
 
-    if link_path.is_symlink():
+    if link_path.is_symlink() or link_path.is_junction():
         link_path.unlink()
     elif link_path.exists():
         shutil.rmtree(link_path)
 
     print(f"creating symlink: {link_path} -> {source_path}", file=sys.stderr)
     link_path.absolute().parent.mkdir(parents=True, exist_ok=True)  # Ensure link's parent directory exists
-    link_path.symlink_to(source_path.absolute(), target_is_directory=True)
+    try:
+        link_path.symlink_to(source_path.absolute(), target_is_directory=True)
+    except OSError:
+        # On Windows, symlinks require Developer Mode or admin privileges.
+        # Fall back to a directory junction which works without elevation.
+        import subprocess
+        subprocess.check_call(
+            ["cmd", "/c", "mklink", "/J", str(link_path.absolute()), str(source_path.absolute())],
+            stdout=subprocess.DEVNULL,
+        )
 
 
 # --- third party packages -----

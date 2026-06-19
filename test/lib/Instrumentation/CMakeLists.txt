@@ -42,4 +42,13 @@ foreach( plugin ${GPU_INSTRUMENTATION_PASSES} )
     if(NOT MSVC)
       target_compile_options(${plugin} PRIVATE -fvisibility=default)
     endif()
+    # icx-cl embeds /DEFAULTLIB:libmmd.lib etc. in every .obj file. Suppress them
+    # so the resulting DLL does not require Intel oneAPI to be in the DLL search path.
+    if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+      target_link_options(${plugin} PRIVATE
+        /Qoption,link,/NODEFAULTLIB:libmmd.lib
+#        /Qoption,link,/NODEFAULTLIB:svml_dispmd.lib
+#        /Qoption,link,/NODEFAULTLIB:libircmt.lib
+      )
+    endif()
 endforeach()

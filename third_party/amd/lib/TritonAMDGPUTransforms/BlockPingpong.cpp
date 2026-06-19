@@ -854,7 +854,11 @@ LogicalResult Pingponger::transformChainedDotSchedule(OpBuilder &builder,
 LogicalResult
 Pingponger::transformTwoClusterWithLocalLoadAndAll(OpBuilder &builder,
                                                    Location loc) {
-  Operation *gLoadRhs = useAsyncCopy ? asyncCopyOps[1] : gLoadOps[1];
+  Operation *gLoadRhs = nullptr;
+  if (useAsyncCopy)
+    gLoadRhs = asyncCopyOps[1].getOperation();
+  else
+    gLoadRhs = gLoadOps[1].getOperation();
   builder.setInsertionPointAfter(gLoadRhs);
   updateOpInsertion(gLoadRhs);
 

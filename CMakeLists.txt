@@ -295,6 +295,13 @@ if(NOT MSVC)
 
 else()
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /wd4244 /wd4624 /wd4715 /wd4530")
+  # ICX (Intel clang-cl) on Windows defaults to -fno-exceptions unlike MSVC.
+  # Enable exceptions globally via /EHsc; triton core libraries that must not
+  # use exceptions get /EHs-c- via TRITON_DISABLE_EH_RTTI_FLAGS.
+  if(CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM|Clang")
+    set(TRITON_DISABLE_EH_RTTI_FLAGS "$<$<COMPILE_LANGUAGE:CXX>:/EHs-c-;/GR->")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /EHsc")
+  endif()
 endif()
 
 include_directories(".")
@@ -358,14 +365,16 @@ if(TRITON_BUILD_PYTHON_MODULE)
 
   get_property(triton_libs GLOBAL PROPERTY TRITON_LIBS)
   get_property(triton_plugins GLOBAL PROPERTY TRITON_PLUGINS)
+
+  option(TRITON_STRIP_NVPTX_AMD "Remove NVIDIA/AMD LLVM/MLIR backends to reduce binary size" OFF)
+
   set(TRITON_LIBRARIES
     ${triton_libs}
     ${triton_plugins}
 
     # mlir
-    MLIRNVVMDialect
-    MLIRNVVMToLLVMIRTranslation
-    MLIRGPUToNVVMTransforms
+    MLIRGPUToGPURuntimeTransforms
+    MLIRGPUTransforms
     MLIRIR
     MLIRControlFlowToLLVM
     MLIRPass
@@ -374,24 +383,32 @@ if(TRITON_BUILD_PYTHON_MODULE)
     MLIRSupport
     MLIRTargetLLVMIRExport
     MLIRMathToLLVM
-    MLIRROCDLToLLVMIRTranslation
     MLIRGPUDialect
     MLIRSCFToControlFlow
     MLIRIndexToLLVM
-    MLIRGPUToROCDLTransforms
     MLIRUBToLLVM
 
     # LLVM
     LLVMPasses
-    LLVMNVPTXCodeGen
-    # LLVMNVPTXAsmPrinter
-    LLVMAMDGPUCodeGen
-    LLVMAMDGPUAsmParser
 
     Python3::Module
     pybind11::headers
 
   )
+
+  if(NOT TRITON_STRIP_NVPTX_AMD)
+    list(APPEND TRITON_LIBRARIES
+      MLIRAMDGPUDialect
+      MLIRNVVMDialect
+      MLIRNVVMToLLVMIRTranslation
+      MLIRGPUToNVVMTransforms
+      MLIRROCDLToLLVMIRTranslation
+      MLIRGPUToROCDLTransforms
+      LLVMNVPTXCodeGen
+      LLVMAMDGPUCodeGen
+      LLVMAMDGPUAsmParser
+    )
+  endif()
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64" OR # Linux arm64
      CMAKE_SYSTEM_PROCESSOR MATCHES "arm64" OR # macOS arm64
      CMAKE_OSX_ARCHITECTURES MATCHES "arm64")  # also macOS arm64
@@ -424,6 +441,9 @@ if(TRITON_BUILD_PYTHON_MODULE)
 
   set(TRITON_BACKENDS_TUPLE "(${TRITON_BACKENDS_TUPLE})")
   add_compile_definitions(TRITON_BACKENDS_TUPLE=${TRITON_BACKENDS_TUPLE})
+  if(TRITON_STRIP_NVPTX_AMD)
+    add_compile_definitions(TRITON_STRIP_NVPTX_AMD)
+  endif()
   add_library(triton SHARED ${PYTHON_SRC_PATH}/main.cc
                   ${PYTHON_SRC_PATH}/ir.cc
                   ${PYTHON_SRC_PATH}/gluon_ir.cc
@@ -457,6 +477,18 @@ if(TRITON_BUILD_PYTHON_MODULE)
     target_link_libraries(triton PRIVATE z)
   endif()
   target_link_options(triton PRIVATE ${LLVM_LDFLAGS})
+  # icx-cl (IntelLLVM) embeds /DEFAULTLIB:libmmd.lib, svml_dispmd.lib, libircmt.lib
+  # into every .obj via compiler directives. These Intel runtime DLLs are only in the
+  # oneAPI tree (not System32), so Python 3.8+'s restricted loader cannot find them.
+  # All referenced math symbols are available in ucrtbase.dll (Universal CRT).
+  # /Qoption,link, is required to forward linker-only flags through icx-cl to link.exe.
+  if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+    target_link_options(triton PRIVATE
+      /Qoption,link,/NODEFAULTLIB:libmmd.lib
+#      /Qoption,link,/NODEFAULTLIB:svml_dispmd.lib
+#      /Qoption,link,/NODEFAULTLIB:libircmt.lib
+    )
+  endif()
 
   if(NOT TRITON_EXT_ENABLED)
     # When extensions are disabled, only export the Python entrypoint.

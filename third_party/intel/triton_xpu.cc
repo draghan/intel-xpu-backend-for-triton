@@ -274,7 +274,7 @@ void init_triton_intel(py::module &&m) {
         llvm::Error Err = passPlugin.takeError();
         std::string ErrMsg =
             "Pass Plugin Error: " + llvm::toString(std::move(Err));
-        throw std::runtime_error(ErrMsg);
+        llvm::report_fatal_error(llvm::StringRef(ErrMsg));
       }
       passPlugin->registerPassBuilderCallbacks(pb);
     }

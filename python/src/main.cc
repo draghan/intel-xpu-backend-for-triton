@@ -4,6 +4,20 @@
 
 namespace py = pybind11;
 
+#ifdef _MSC_VER
+// MSVC has trouble with tuple expansion macros for TRITON_BACKENDS_TUPLE.
+#define DECLARE_ALL_BACKENDS()                                                  \
+  void init_triton_intel(pybind11::module &&m);                                \
+  void init_triton_nvidia(pybind11::module &&m);                               \
+  void init_triton_amd(pybind11::module &&m);                                  \
+  void init_triton_proton(pybind11::module &&m)
+
+#define INIT_ALL_BACKENDS(m)                                                    \
+  init_triton_intel((m).def_submodule("intel"));                              \
+  init_triton_nvidia((m).def_submodule("nvidia"));                            \
+  init_triton_amd((m).def_submodule("amd"));                                  \
+  init_triton_proton((m).def_submodule("proton"))
+#else
 #define FOR_EACH_1(MACRO, X) MACRO(X)
 #define FOR_EACH_2(MACRO, X, ...) MACRO(X) FOR_EACH_1(MACRO, __VA_ARGS__)
 #define FOR_EACH_3(MACRO, X, ...) MACRO(X) FOR_EACH_2(MACRO, __VA_ARGS__)
@@ -22,19 +36,17 @@ namespace py = pybind11;
   CONCATENATE(FOR_EACH_, FOR_EACH_NARG_HELPER(__VA_ARGS__))(MACRO, __VA_ARGS__)
 #define FOR_EACH_NARG_HELPER(...) FOR_EACH_NARG(__VA_ARGS__)
 
-// New macro to remove parentheses
 #define REMOVE_PARENS(...) __VA_ARGS__
-
-// Intermediate macro to ensure correct expansion
 #define FOR_EACH_P_INTERMEDIATE(MACRO, ...) FOR_EACH(MACRO, __VA_ARGS__)
-
-// Modified FOR_EACH to handle parentheses
 #define FOR_EACH_P(MACRO, ARGS_WITH_PARENS)                                    \
   FOR_EACH_P_INTERMEDIATE(MACRO, REMOVE_PARENS ARGS_WITH_PARENS)
 
 #define DECLARE_BACKEND(name) void init_triton_##name(pybind11::module &&m);
-
 #define INIT_BACKEND(name) init_triton_##name(m.def_submodule(#name));
+
+#define DECLARE_ALL_BACKENDS() FOR_EACH_P(DECLARE_BACKEND, TRITON_BACKENDS_TUPLE)
+#define INIT_ALL_BACKENDS(m) FOR_EACH_P(INIT_BACKEND, TRITON_BACKENDS_TUPLE)
+#endif
 
 void init_triton_env_vars(pybind11::module &m);
 void init_triton_ir(pybind11::module &&m);
@@ -46,7 +58,7 @@ void init_gluon_ir(pybind11::module &&m);
 void init_gsan_testing(pybind11::module &&m);
 void init_linear_layout(pybind11::module &&m);
 void init_native_specialize(pybind11::module &m);
-FOR_EACH_P(DECLARE_BACKEND, TRITON_BACKENDS_TUPLE)
+DECLARE_ALL_BACKENDS();
 
 PYBIND11_MODULE(libtriton, m) {
   m.doc() = "Python bindings to the C++ Triton API";
@@ -60,5 +72,5 @@ PYBIND11_MODULE(libtriton, m) {
   init_gsan_testing(m.def_submodule("gsan_testing"));
   init_linear_layout(m.def_submodule("linear_layout"));
   init_gluon_ir(m.def_submodule("gluon_ir"));
-  FOR_EACH_P(INIT_BACKEND, TRITON_BACKENDS_TUPLE)
+  INIT_ALL_BACKENDS(m);
 }

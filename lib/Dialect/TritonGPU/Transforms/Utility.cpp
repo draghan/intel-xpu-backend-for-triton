@@ -24,9 +24,14 @@
 namespace tt = mlir::triton;
 namespace ttg = mlir::triton::gpu;
 namespace ttng = mlir::triton::nvidia_gpu;
+
+// Place 'using namespace' at file scope to avoid ambiguity between
+// mlir::detail and mlir::triton::detail in MLIR template headers under ICX.
+using namespace mlir;
+using namespace mlir::triton;
+
 namespace mlir {
 
-using namespace triton;
 
 SmallVector<unsigned, 3> mmaVersionToInstrShape(int version,
                                                 const ArrayRef<int64_t> &shape,

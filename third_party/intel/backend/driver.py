@@ -285,6 +285,22 @@ class ExtensionUtils:
                 ctypes.windll.kernel32.FreeLibrary(handle)
 
 
+def _get_prebuilt_module(hex_key: str, name: str, suffix: str):
+    """Look for a pre-compiled module shipped inside the triton package.
+
+    The pre-built cache is stored under triton/_prebuilt_cache/<base32_key>/<name><suffix>.
+    This allows deploying triton to machines without a C/C++ compiler.
+    """
+    from triton.runtime.cache import _base32
+    base32_key = _base32(hex_key)
+    prebuilt_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                                "_prebuilt_cache", base32_key)
+    candidate = os.path.join(prebuilt_dir, f"{name}{suffix}")
+    if os.path.isfile(candidate):
+        return candidate
+    return None
+
+
 def compile_module_from_src(src: str, name: str):
     hasher = hashlib.sha256(__CACHE_VERSION.encode("utf-8"))
     hasher.update((src + platform_key()).encode("utf-8"))
@@ -292,6 +308,9 @@ def compile_module_from_src(src: str, name: str):
     cache = get_cache_manager(key)
     suffix = sysconfig.get_config_var("EXT_SUFFIX")
     cache_path = cache.get_file(f"{name}{suffix}")
+    if cache_path is None:
+        # Check for pre-built modules shipped inside the wheel
+        cache_path = _get_prebuilt_module(key, name, suffix)
     if cache_path is None:
         with tempfile.TemporaryDirectory() as tmpdir:
             src_path = os.path.join(tmpdir, "main.cpp")

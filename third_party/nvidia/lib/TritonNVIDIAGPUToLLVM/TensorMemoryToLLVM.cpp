@@ -60,7 +60,8 @@ TMemCopyAtom getTMemCopyAtom(const LinearLayout &cvt, int bitwidth) {
     assert(i == 0 || i == 1);
     return cvt.getBasis(kRow, llvm::Log2_32(32) + i, kOffset) == 0;
   };
-  auto multicast = multicastBit(0) | multicastBit(1) << 1;
+  int multicast = static_cast<int>(multicastBit(0)) |
+                  (static_cast<int>(multicastBit(1)) << 1);
   if (multicast == 0) {
     // TODO we will assert this in the verifier
     if (cvt.getInDimSize(kCol) * bitwidth == 128) {
@@ -499,12 +500,14 @@ static void combinePartialReductions(Location loc,
     return;
   auto isMin = redOp == TMEMLoadReduceModifier::MIN;
   auto applyMinMax = [&](Value lhs, Value rhs) {
-    return useNaN ? (isMin ? LLVM::MinimumOp::create(rewriter, loc, lhs, rhs)
-                           : LLVM::MaximumOp::create(rewriter, loc, lhs, rhs))
-                        ->getResult(0)
-                  : (isMin ? LLVM::MinNumOp::create(rewriter, loc, lhs, rhs)
-                           : LLVM::MaxNumOp::create(rewriter, loc, lhs, rhs))
-                        ->getResult(0);
+    if (useNaN) {
+      if (isMin)
+        return LLVM::MinimumOp::create(rewriter, loc, lhs, rhs).getResult();
+      return LLVM::MaximumOp::create(rewriter, loc, lhs, rhs).getResult();
+    }
+    if (isMin)
+      return LLVM::MinNumOp::create(rewriter, loc, lhs, rhs).getResult();
+    return LLVM::MaxNumOp::create(rewriter, loc, lhs, rhs).getResult();
   };
   // Use tree reduction: pair up elements at each level
   while (redvalVals.size() > 1) {

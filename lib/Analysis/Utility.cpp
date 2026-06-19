@@ -21,10 +21,15 @@
 #include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/SmallSet.h"
 
+// Place 'using namespace' at file scope (outside 'namespace mlir {}') to avoid
+// ambiguity between mlir::detail and mlir::triton[::gpu]::detail when ICX/clang
+// instantiates MLIR template headers (TypeID.h etc.) within this TU.
+using namespace mlir;
+using namespace mlir::triton;
+using namespace mlir::triton::gpu;
+
 namespace mlir {
 
-using namespace triton;
-using namespace triton::gpu;
 
 SmallVector<unsigned> ReduceOpHelper::getOrderWithAxisAtBeginning() {
   auto order = toLinearEncoding(srcTy).getOrder();

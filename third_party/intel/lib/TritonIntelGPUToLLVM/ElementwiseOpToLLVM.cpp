@@ -456,11 +456,16 @@ static SmallVector<Value> Fp_to_Fp8_RTNE(Location loc,
   constexpr int64_t DST_NAN = 0x7F;
   constexpr int64_t DST_MAX =
       std::is_same_v<DstTy, Float8E5M2Type> ? 0x7B : DST_NAN - 1;
-  constexpr bool IS_FP16 = std::is_same_v<SrcTy, Float16Type>;
   TritonLLVMIRRewriter b(loc, rewriter);
-  auto srcTy = IS_FP16 ? f16_ty : f32_ty; // BF16 is converted to FP32 below
+  auto srcTy = std::is_same_v<SrcTy, Float16Type>
+                   ? f16_ty
+                   : f32_ty; // BF16 is converted to FP32 below
   auto srcITy = rewriter.getIntegerType(SrcBits);
-  auto fval = [&b](float v) { return IS_FP16 ? b.f16_val(v) : b.f32_val(v); };
+  auto fval = [&b](float v) {
+    if constexpr (std::is_same_v<SrcTy, Float16Type>)
+      return b.f16_val(v);
+    return b.f32_val(v);
+  };
   auto ival = [&](int64_t v) { return b.int_val(SrcBits, v); };
   auto zero = ival(0);
 

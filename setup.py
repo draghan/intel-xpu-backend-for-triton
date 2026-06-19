@@ -179,14 +179,23 @@ def update_symlink(link_path, source_path):
     source_path = Path(source_path)
     link_path = Path(link_path)
 
-    if link_path.is_symlink():
+    if link_path.is_symlink() or link_path.is_junction():
         link_path.unlink()
     elif link_path.exists():
         shutil.rmtree(link_path)
 
     print(f"creating symlink: {link_path} -> {source_path}", file=sys.stderr)
     link_path.absolute().parent.mkdir(parents=True, exist_ok=True)  # Ensure link's parent directory exists
-    link_path.symlink_to(source_path.absolute(), target_is_directory=True)
+    try:
+        link_path.symlink_to(source_path.absolute(), target_is_directory=True)
+    except OSError:
+        # On Windows, symlinks require Developer Mode or admin privileges.
+        # Fall back to a directory junction which works without elevation.
+        import subprocess
+        subprocess.check_call(
+            ["cmd", "/c", "mklink", "/J", str(link_path.absolute()), str(source_path.absolute())],
+            stdout=subprocess.DEVNULL,
+        )
 
 
 # ---- cmake extension ----
@@ -289,8 +298,8 @@ class CMakeBuild(build_ext):
             "-DTRITON_BUILD_PYTHON_MODULE=ON",
             "-DPython3_EXECUTABLE:FILEPATH=" + sys.executable,
             "-DPython3_INCLUDE_DIR=" + python_include_dir,
-            "-DTRITON_CODEGEN_BACKENDS=" + ';'.join([b.name for b in backends if not b.is_external]),
-            "-DTRITON_PLUGIN_DIRS=" + ';'.join([b.src_dir for b in backends if b.is_external]),
+            "-DTRITON_CODEGEN_BACKENDS=" + ';'.join([b.name for b in all_backends if not b.is_external]),
+            "-DTRITON_PLUGIN_DIRS=" + ';'.join([b.src_dir for b in all_backends if b.is_external]),
             "-DTRITON_WHEEL_DIR=" + wheeldir,
             f"-DTRITON_CACHE_PATH={get_triton_cache_path()}",
             f"-DTRITON_VERSION={TRITON_VERSION}",
@@ -379,7 +388,12 @@ class CMakeBuild(build_ext):
         subprocess.check_call(["cmake", "--build", ".", "--target", "mlir-doc"], cwd=cmake_dir)
 
 
-backends = [*BackendInstaller.copy(["intel", "nvidia", "amd"]), *BackendInstaller.copy_externals()]
+# All backends needed for cmake (core triton has cross-dependencies on nvidia/amd dialects)
+all_backends = [*BackendInstaller.copy(["intel", "nvidia", "amd"]), *BackendInstaller.copy_externals()]
+
+# Only package the backends the user wants (default: intel-only for XPU wheels)
+_package_backend_names = os.environ.get("TRITON_PACKAGE_BACKENDS", "intel").split(";")
+backends = [b for b in all_backends if b.name in _package_backend_names or b.is_external]
 
 
 def get_package_dirs():

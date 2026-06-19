@@ -415,13 +415,13 @@ static Value promoteOperand(OpBuilder &builder, Location loc, Value operand,
         unsigned tgtBitWidth = elemType.getIntOrFloatBitWidth(),
                  valBitWidth = cast<RankedTensorType>(operand.getType())
                                    .getElementTypeBitWidth();
-        Operation *castOp =
-            (valBitWidth <= tgtBitWidth)
-                ? arith::ExtSIOp::create(builder, loc, tensorPromotedType,
-                                         operand)
-                : arith::TruncIOp::create(builder, loc, tensorPromotedType,
-                                          operand);
-        return castOp->getResult(0);
+        if (valBitWidth <= tgtBitWidth)
+          return arith::ExtSIOp::create(builder, loc, tensorPromotedType,
+                                        operand)
+              .getResult();
+        return arith::TruncIOp::create(builder, loc, tensorPromotedType,
+                                       operand)
+            .getResult();
       });
 }
 
